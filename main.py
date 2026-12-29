@@ -1,5 +1,6 @@
 
 import os
+import random
 import sqlite3
 import logging
 import time
@@ -37,9 +38,25 @@ CREATE TABLE IF NOT EXISTS renewals (
     status TEXT DEFAULT 'pending'
 )
 """)
+db.execute("""
+CREATE TABLE IF NOT EXISTS solved (
+    user_id INTEGER,
+    question INTEGER,
+    PRIMARY KEY (user_id, question)
+)
+""")
 db.commit()
 
 GAME_SECONDS = 30 * 60
+
+# (السؤال، الخيارات، رقم الإجابة الصحيحة). أضف الأسئلة الجديدة في آخر القائمة.
+QUESTIONS = [
+    ("ما عاصمة فرنسا؟", ["باريس", "لندن", "روما"], 0),
+    ("كم عدد قارات العالم؟", ["خمس", "سبع", "تسع"], 1),
+    ("ما أكبر كوكب في المجموعة الشمسية؟", ["المريخ", "الأرض", "المشتري"], 2),
+    ("ما عاصمة اليابان؟", ["طوكيو", "بكين", "سيول"], 0),
+    ("كم ضلعاً للمسدس؟", ["خمسة", "ستة", "ثمانية"], 1),
+]
 
 def register(user):
     db.execute(
@@ -157,7 +174,7 @@ async def decide_renewal(query, context):
         logging.warning("Could not notify the customer about the renewal")
 
 async def myid(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    await update.message.reply_text(f"رقمك: {update.effective_user.id}")
+    await update.effective_message.reply_text(f"رقمك: {update.effective_user.id}")
 
 def main_menu():
     return InlineKeyboardMarkup([
@@ -170,16 +187,21 @@ def main_menu():
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     user = update.effective_user
     register(user)
-    await update.message.reply_text(
+    seconds = remaining(user.id)
+    if seconds:
+        status = f"المتبقي من وقت لعبك: {-(-seconds // 60)} دقيقة."
+    else:
+        status = time_over_text()
+    await update.effective_message.reply_text(
         f"أهلاً {user.first_name} في بوت عدنان حجك للألعاب! 🎉\n"
-        "لديك 30 دقيقة لعب مجانية، ونقاطك افتراضية داخل البوت.",
-        reply_markup=main_menu()
+        f"{status}\nنقاطك افتراضية داخل البوت.",
+        reply_markup=main_menu() if seconds else renew_menu()
     )
 
 async def points(update: Update, context: ContextTypes.DEFAULT_TYPE):
     register(update.effective_user)
     player = get_player(update.effective_user.id)
-    await update.message.reply_text(f"🪙 رصيدك: {player[0]} نقطة")
+    await update.effective_message.reply_text(f"🪙 رصيدك: {player[0]} نقطة")
 
 async def buttons(update: Update, context: ContextTypes.DEFAULT_TYPE):
     query = update.callback_query
@@ -229,13 +251,26 @@ async def buttons(update: Update, context: ContextTypes.DEFAULT_TYPE):
         if remaining(user_id) <= 0:
             await query.edit_message_text(time_over_text(), reply_markup=renew_menu())
             return
-        context.user_data["quiz_answered"] = False
+        solved = {row[0] for row in db.execute(
+            "SELECT question FROM solved WHERE user_id=?", (user_id,)
+        )}
+        unsolved = [i for i in range(len(QUESTIONS)) if i not in solved]
+        if not unsolved:
+            await query.edit_message_text(
+                "🏆 أجبت عن كل الأسئلة!",
+                reply_markup=InlineKeyboardMarkup([
+                    [InlineKeyboardButton("🔙 القائمة", callback_data="home")]
+                ])
+            )
+            return
+
+        number = random.choice(unsolved)
+        text, options, _ = QUESTIONS[number]
         await query.edit_message_text(
-            "❓ ما عاصمة فرنسا؟",
+            f"❓ {text}",
             reply_markup=InlineKeyboardMarkup([
-                [InlineKeyboardButton("باريس", callback_data="answer_paris")],
-                [InlineKeyboardButton("لندن", callback_data="answer_london")],
-                [InlineKeyboardButton("روما", callback_data="answer_rome")]
+                [InlineKeyboardButton(option, callback_data=f"answer_{number}_{i}")]
+                for i, option in enumerate(options)
             ])
         )
 
@@ -244,25 +279,31 @@ async def buttons(update: Update, context: ContextTypes.DEFAULT_TYPE):
             await query.edit_message_text(time_over_text(), reply_markup=renew_menu())
             return
 
-        if context.user_data.get("quiz_answered"):
-            await query.edit_message_text("لقد أجبت عن هذا السؤال سابقاً.")
-            return
+        _, number, choice = query.data.split("_")
+        number = int(number)
 
-        context.user_data["quiz_answered"] = True
-
-        if query.data == "answer_paris":
-            db.execute(
-                "UPDATE players SET points = points + 10 WHERE user_id=?",
-                (user_id,)
-            )
-            db.commit()
-            result = "✅ إجابة صحيحة! ربحت 10 نقاط."
-        else:
+        if int(choice) != QUESTIONS[number][2]:
             result = "❌ إجابة غير صحيحة."
+        else:
+            # النقاط تُمنح مرة واحدة لكل سؤال
+            first_time = db.execute(
+                "INSERT OR IGNORE INTO solved (user_id, question) VALUES (?, ?)",
+                (user_id, number)
+            ).rowcount
+            if first_time:
+                db.execute(
+                    "UPDATE players SET points = points + 10 WHERE user_id=?",
+                    (user_id,)
+                )
+                result = "✅ إجابة صحيحة! ربحت 10 نقاط."
+            else:
+                result = "لقد أجبت عن هذا السؤال سابقاً."
+            db.commit()
 
         await query.edit_message_text(
             result,
             reply_markup=InlineKeyboardMarkup([
+                [InlineKeyboardButton("❓ سؤال آخر", callback_data="quiz")],
                 [InlineKeyboardButton("🔙 القائمة", callback_data="home")]
             ])
         )
