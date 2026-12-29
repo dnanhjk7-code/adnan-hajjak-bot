@@ -5,6 +5,7 @@ import logging
 import time
 
 from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup
+from telegram.error import InvalidToken, TelegramError
 from telegram.ext import (
     Application,
     CommandHandler,
@@ -13,15 +14,27 @@ from telegram.ext import (
 )
 
 logging.basicConfig(level=logging.INFO)
+# httpx يطبع رابط الطلب كاملاً، وفيه التوكن
+logging.getLogger("httpx").setLevel(logging.WARNING)
 TOKEN = os.getenv("BOT_TOKEN")
+ADMIN_ID = os.getenv("ADMIN_ID", "").strip()
+RENEW_PRICE = "500 ليرة جديدة"
 
-db = sqlite3.connect("players.db", check_same_thread=False)
+DB_PATH = os.path.join(os.getenv("RAILWAY_VOLUME_MOUNT_PATH", "."), "players.db")
+db = sqlite3.connect(DB_PATH, check_same_thread=False)
 db.execute("""
 CREATE TABLE IF NOT EXISTS players (
     user_id INTEGER PRIMARY KEY,
     name TEXT,
     points INTEGER DEFAULT 0,
     started_at INTEGER DEFAULT 0
+)
+""")
+db.execute("""
+CREATE TABLE IF NOT EXISTS renewals (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    user_id INTEGER,
+    status TEXT DEFAULT 'pending'
 )
 """)
 db.commit()
@@ -46,6 +59,105 @@ def remaining(user_id):
     if not player:
         return 0
     return max(0, GAME_SECONDS - (int(time.time()) - player[1]))
+
+def add_time(user_id):
+    # يضيف 30 دقيقة فوق الوقت المتبقي
+    db.execute(
+        "UPDATE players SET started_at=? WHERE user_id=?",
+        (int(time.time()) + remaining(user_id), user_id)
+    )
+
+def time_over_text():
+    return f"⌛ انتهى وقت اللعب. لتجديد 30 دقيقة ادفع {RENEW_PRICE}، ثم اضغط «دفعت»."
+
+def renew_menu():
+    return InlineKeyboardMarkup([
+        [InlineKeyboardButton("💳 دفعت، جدد وقتي", callback_data="renew")],
+        [InlineKeyboardButton("🔙 القائمة", callback_data="home")]
+    ])
+
+async def request_renewal(query, context):
+    user = query.from_user
+    if not ADMIN_ID:
+        await query.edit_message_text("التجديد غير متاح حالياً. تواصل مع صاحب البوت.")
+        return
+
+    pending = db.execute(
+        "SELECT id FROM renewals WHERE user_id=? AND status='pending'",
+        (user.id,)
+    ).fetchone()
+    if pending:
+        request_id = pending[0]
+    else:
+        request_id = db.execute(
+            "INSERT INTO renewals (user_id) VALUES (?)", (user.id,)
+        ).lastrowid
+        db.commit()
+
+    username = f"@{user.username}" if user.username else "بدون معرف"
+    try:
+        await context.bot.send_message(
+            int(ADMIN_ID),
+            f"💳 طلب تجديد #{request_id}\n"
+            f"الزبون: {user.first_name} ({username})\n"
+            f"الرقم: {user.id}\n"
+            f"المبلغ: {RENEW_PRICE}\n"
+            "وافق فقط بعد ما يوصلك المبلغ.",
+            reply_markup=InlineKeyboardMarkup([[
+                InlineKeyboardButton("✅ وصل المبلغ", callback_data=f"approve_{request_id}"),
+                InlineKeyboardButton("❌ رفض", callback_data=f"reject_{request_id}")
+            ]])
+        )
+    except (TelegramError, ValueError):
+        logging.warning("Could not send the renewal request to ADMIN_ID")
+        await query.edit_message_text(
+            "تعذر إرسال الطلب. تواصل مع صاحب البوت.", reply_markup=renew_menu()
+        )
+        return
+
+    await query.edit_message_text("⏳ وصل طلبك. سيتجدد وقتك بعد تأكيد الدفع.")
+
+async def decide_renewal(query, context):
+    if str(query.from_user.id) != ADMIN_ID:
+        return
+
+    action, request_id = query.data.split("_")
+    row = db.execute(
+        "SELECT user_id FROM renewals WHERE id=? AND status='pending'",
+        (int(request_id),)
+    ).fetchone()
+    if not row:
+        await query.edit_message_text("تمت معالجة هذا الطلب سابقاً.")
+        return
+
+    customer_id = row[0]
+    approved = action == "approve"
+    db.execute(
+        "UPDATE renewals SET status=? WHERE id=?",
+        ("approved" if approved else "rejected", int(request_id))
+    )
+    if approved:
+        add_time(customer_id)
+    db.commit()
+
+    await query.edit_message_text(
+        f"{'✅ تم تجديد' if approved else '❌ تم رفض'} الطلب #{request_id}"
+    )
+    try:
+        if approved:
+            await context.bot.send_message(
+                customer_id, "✅ تم تأكيد الدفع وأضيفت 30 دقيقة.",
+                reply_markup=main_menu()
+            )
+        else:
+            await context.bot.send_message(
+                customer_id, "❌ لم يتم تأكيد الدفع. تواصل مع صاحب البوت."
+            )
+    except TelegramError:
+        logging.warning("Could not notify the customer about the renewal")
+
+async def myid(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    await update.message.reply_text(f"رقمك: {update.effective_user.id}")
 
 def main_menu():
     return InlineKeyboardMarkup([
@@ -76,7 +188,13 @@ async def buttons(update: Update, context: ContextTypes.DEFAULT_TYPE):
     register(user)
     user_id = user.id
 
-    if query.data == "home":
+    if query.data == "renew":
+        await request_renewal(query, context)
+
+    elif query.data.startswith(("approve_", "reject_")):
+        await decide_renewal(query, context)
+
+    elif query.data == "home":
         await query.edit_message_text("القائمة الرئيسية:", reply_markup=main_menu())
 
     elif query.data == "points":
@@ -93,16 +211,11 @@ async def buttons(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 ])
             )
         else:
-            await query.edit_message_text(
-                "انتهى وقت اللعب المجاني. يمكنك العودة لاحقاً.",
-                reply_markup=InlineKeyboardMarkup([
-                    [InlineKeyboardButton("🔙 القائمة", callback_data="home")]
-                ])
-            )
+            await query.edit_message_text(time_over_text(), reply_markup=renew_menu())
 
     elif query.data == "games":
         if remaining(user_id) <= 0:
-            await query.edit_message_text("انتهى وقت اللعب المجاني.")
+            await query.edit_message_text(time_over_text(), reply_markup=renew_menu())
             return
         await query.edit_message_text(
             "🎮 اختر لعبة:",
@@ -114,7 +227,7 @@ async def buttons(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     elif query.data == "quiz":
         if remaining(user_id) <= 0:
-            await query.edit_message_text("انتهى وقت اللعب المجاني.")
+            await query.edit_message_text(time_over_text(), reply_markup=renew_menu())
             return
         context.user_data["quiz_answered"] = False
         await query.edit_message_text(
@@ -128,7 +241,7 @@ async def buttons(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     elif query.data.startswith("answer_"):
         if remaining(user_id) <= 0:
-            await query.edit_message_text("انتهى وقت اللعب.")
+            await query.edit_message_text(time_over_text(), reply_markup=renew_menu())
             return
 
         if context.user_data.get("quiz_answered"):
@@ -154,21 +267,21 @@ async def buttons(update: Update, context: ContextTypes.DEFAULT_TYPE):
             ])
         )
 
-async def main():
+def main():
     if not TOKEN:
-        raise ValueError("BOT_TOKEN is missing")
+        raise SystemExit("BOT_TOKEN is missing")
 
-    app = Application.builder().token(TOKEN).build()
-    app.add_handler(CommandHandler("start", start))
-    app.add_handler(CommandHandler("points", points))
-    app.add_handler(CallbackQueryHandler(buttons))
-
-    logging.info("Adnan Hajjak Bot is running!")
-    await app.initialize()
-    await app.start()
-    await app.updater.start_polling()
-    await app.updater.wait_for_stop()
+    try:
+        app = Application.builder().token(TOKEN).build()
+        app.add_handler(CommandHandler("start", start))
+        app.add_handler(CommandHandler("points", points))
+        app.add_handler(CommandHandler("myid", myid))
+        app.add_handler(CallbackQueryHandler(buttons))
+        logging.info("Adnan Hajjak Bot is starting (BOT_TOKEN is set)")
+        app.run_polling()
+    except InvalidToken:
+        # رسالة الخطأ الأصلية تتضمن التوكن
+        raise SystemExit("BOT_TOKEN was rejected by Telegram") from None
 
 if __name__ == "__main__":
-    import asyncio
-    asyncio.run(main())
+    main()
